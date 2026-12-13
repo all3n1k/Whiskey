@@ -3762,17 +3762,13 @@ impl Module {
         }
     }
 
+    /// A constant index is the same in every lane. A `waveReadLaneFirst` is
+    /// not taken here: it is uniform only among the lanes of its own
+    /// iteration, and read after a loop that lanes leave at different
+    /// iterations it differs between them. [`Module::fold_uniform_wave_reads`]
+    /// decides it where it is read.
     fn is_wave_uniform_handle_index(&self, v: V) -> bool {
-        if self.int_k(v).is_some() {
-            return true;
-        }
-        let V::Inst(i) = v else {
-            return false;
-        };
-        let Op::Call(f, _) = &self.insts[i as usize].op else {
-            return false;
-        };
-        self.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"
+        self.int_k(v).is_some()
     }
 
     /// The constant `x` of the integer type `ty`, kept sign-extended as
@@ -19413,6 +19409,61 @@ mod pr3145_tests {
         };
         assert_eq!(heap_nu_flag(u_join), Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
         assert_eq!(heap_nu_flag(d_join), Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
+    }
+
+    #[test]
+    fn wave_read_lane_first_in_a_divergent_loop_is_not_uniform_after_it() {
+        // Lanes leave the loop at different iterations, each keeping the
+        // `waveReadLaneFirst` of its own last iteration: after the loop the
+        // value differs between lanes, though it is uniform inside.
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let r_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k4 = m.i32(4);
+        let k11 = m.i32(11);
+        let u_undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+        let props = m.aggregate(props_ty, &[k11, k0]);
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let hdr = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(hdr));
+
+        let i_phi = m.phi(hdr, i32t);
+        let x = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+        let i_next = m.bin(hdr, Bin::Add, i_phi, k1);
+        let leave = m.cmp(hdr, pred::IULT, tid, i_next);
+        m.terminate(hdr, Term::CondBr(leave, exit, hdr));
+        m.set_phi(i_phi, vec![(k0, entry), (i_next, hdr)]);
+
+        let heap = m.emit_dx_op(exit, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[x, bfalse, btrue]);
+        let ann = m.emit_dx_op(exit, "annotateHandle", Attr::ReadNone, h_ty, 216, &[heap, props]);
+        let load = m.emit_dx_op(exit, "rawBufferLoad.i32", Attr::ReadOnly, r_ty, 139, &[ann, k0, u_undef, mask1, k4]);
+        let v = m.extract(exit, load, 0);
+        let _w = m.call(exit, writes, vec![v, k0]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+        let nu = m.blocks[exit].body.iter().find_map(|&id| {
+            if let Op::Call(f, args) = &m.insts[id as usize].op
+                && m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+            {
+                return m.int_k(args[3]).map(|(_, v)| v != 0);
+            }
+            None
+        });
+        assert_eq!(nu, Some(true), "a lane-first read leaving a divergent loop must keep nonUniformIndex");
     }
 
     #[test]
