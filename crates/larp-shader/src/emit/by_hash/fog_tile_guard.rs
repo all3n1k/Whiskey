@@ -1,4 +1,4 @@
-// From larpcity/larp PR #2998 (GPL-3.0-or-later).
+// The entries of `by_hash::FOG_TILE_GUARD`. From larpcity/larp PR #2998 (GPL-3.0-or-later).
 &[
     0x7DA8_000C, // v_cmpx_gt_u32 s12, v0 (x < width)
     0x7DA8_0A0D, // v_cmpx_gt_u32 s13, v5 (y < height)
